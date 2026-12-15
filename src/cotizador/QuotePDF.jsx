@@ -184,6 +184,8 @@ export function QuotePDF({ quote, onBack }) {
               <thead>
                 <tr style={{ background:"#f0f0f0" }}>
                   <th style={{ padding:"5px 8px", textAlign:"left" }}>Concepto</th>
+                  <th style={{ padding:"5px 8px", textAlign:"left" }}>Condición de pago</th>
+                  <th style={{ padding:"5px 8px", textAlign:"right" }}>% del total</th>
                   <th style={{ padding:"5px 8px", textAlign:"right" }}>Monto</th>
                 </tr>
               </thead>
@@ -191,6 +193,8 @@ export function QuotePDF({ quote, onBack }) {
                 {lines.filter(l=>l.lineType==="hito").map((l,i)=>(
                   <tr key={l.id} style={{ borderBottom:"1px solid #e0e0e0", background:i%2===0?"white":"#f9f9f9" }}>
                     <td style={{ padding:"5px 8px" }}>{l.description}</td>
+                    <td style={{ padding:"5px 8px", color:"#555" }}>{l.milestone || "—"}</td>
+                    <td style={{ padding:"5px 8px", textAlign:"right" }}>{total>0 ? `${Math.round(Number(l.subtotal||0)/total*1000)/10}%` : "—"}</td>
                     <td style={{ padding:"5px 8px", textAlign:"right", fontWeight:600 }}>{fmt(l.subtotal)}</td>
                   </tr>
                 ))}

@@ -121,14 +121,36 @@ export function partidaCobrado(p) {
 // La plata YA cobrada (montoCobrado) es un hecho que no cambia retroactivamente
 // — se preserva tal cual cuando el monto de la fase cambia (ej. se saca o
 // agrega un ítem); solo se recalcula pctAvance como referencia visual.
+// Marca de una partida cuya base es el total del proyecto (en vez de una fase).
+export const BASE_TOTAL = "__TOTAL__";
+
+// Total final del proyecto (con descuentos de fase y redondeo chileno): la base
+// sobre la que se calculan las partidas "Total del proyecto".
+export function totalFinalFases(fases) {
+  return redondearTotal((fases||[]).reduce((s,f)=>s+calcFase(f).ventaConDesc,0));
+}
+
+// Monto que corresponde hoy a una partida vinculada (a una fase o al total del
+// proyecto), o null si la partida es de monto libre.
+function montoVinculado(p, fases, totalProyecto) {
+  if(p.faseId === BASE_TOTAL) return Math.round(totalProyecto * (Number(p.pctTotal)||0) / 100);
+  if(!p.faseId) return null;
+  const fase = (fases||[]).find(f=>String(f.id)===String(p.faseId));
+  return fase ? Math.round(calcFase(fase).ventaConDesc) : null;
+}
+
+// Mantiene el monto de cada partida vinculada a una fase (o al total del
+// proyecto) igual al valor actual, para que un cambio en el costeo no deje
+// avances/cobertura desfasados.
+// La plata YA cobrada (montoCobrado) es un hecho que no cambia retroactivamente
+// — se preserva tal cual cuando el monto cambia (ej. se saca o agrega un
+// ítem); solo se recalcula pctAvance como referencia visual.
 export function syncPartidasConFases(partidas, fases) {
   let changed = false;
+  const totalProyecto = (partidas||[]).some(p=>p.faseId===BASE_TOTAL) ? totalFinalFases(fases) : 0;
   const next = (partidas||[]).map(p => {
-    if(!p.faseId) return p;
-    const fase = (fases||[]).find(f=>String(f.id)===String(p.faseId));
-    if(!fase) return p;
-    const montoActual = Math.round(calcFase(fase).ventaConDesc);
-    if(Number(p.monto)===montoActual) return p;
+    const montoActual = montoVinculado(p, fases, totalProyecto);
+    if(montoActual === null || Number(p.monto)===montoActual) return p;
     changed = true;
     const cobrado = partidaCobrado(p);
     const pctAvanceNuevo = montoActual>0 ? Math.min(100, Math.round((cobrado/montoActual)*1000)/10) : 0;

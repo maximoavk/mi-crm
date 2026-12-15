@@ -2,7 +2,7 @@
 import React, { useState } from "react";
 import { FONT_BODY as FONT, FONT_DISPLAY, FONT_NUM } from "../theme.js";
 import { useTheme } from "../shared/useTheme.js";
-import { calcItem, IVA, calcFase, codigosPorFase, CAT_TIPOS, partidaCobrado } from "../calculos.js";
+import { BASE_TOTAL, calcItem, IVA, calcFase, codigosPorFase, CAT_TIPOS, partidaCobrado } from "../calculos.js";
 import { newItem, CON_IVA, CAT_COLOR } from "./items.js";
 import { treeLine, TREE_ELBOW } from "../shared/tree.js";
 import { TreeCaret } from "../shared/TreeCaret.jsx";
@@ -250,7 +250,7 @@ function ItemRow({ item, codigo, onChange, onDelete, onDuplicate, onReorder, pro
   );
 }
 
-export function FaseBlock({ fase, faseIdx, onChange, onDelete, onDuplicate, productos, partidas, onFichaGuardada, onOpenProducto }) {
+export function FaseBlock({ fase, faseIdx, onChange, onDelete, onDuplicate, productos, partidas, modoTotal, totalProyecto, onFichaGuardada, onOpenProducto }) {
   const { C } = useTheme();
   const [collapsed, setCollapsed] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState({});
@@ -296,16 +296,21 @@ export function FaseBlock({ fase, faseIdx, onChange, onDelete, onDuplicate, prod
   },{});
   const fmt = v => "$"+Math.round(v).toLocaleString("es-CL");
 
-  // Barra de progreso: partidas vinculadas a esta fase
-  const partidasFase = (partidas||[]).filter(p=>String(p.faseId)===String(fase.id));
-  const totalCubierto = partidasFase.reduce((s,p)=>s+Number(p.monto),0);
-  const totalCobrado  = partidasFase.reduce((s,p)=>s+partidaCobrado(p),0);
+  // Barra de progreso de pago. Por fase: las partidas vinculadas a esta fase.
+  // Sobre el total del proyecto: los hitos del total, repartidos en la proporción
+  // que esta fase pesa en el total (así cada fase muestra su parte).
   const ventaRef = calc.descPct > 0 ? calc.ventaConDesc : calc.ventaBruta;
+  const partidasFase = modoTotal
+    ? (partidas||[]).filter(p=>p.faseId===BASE_TOTAL)
+    : (partidas||[]).filter(p=>String(p.faseId)===String(fase.id));
+  const peso = modoTotal ? (totalProyecto>0 ? ventaRef/totalProyecto : 0) : 1;
+  const totalCubierto = partidasFase.reduce((s,p)=>s+Number(p.monto),0) * peso;
+  const totalCobrado  = partidasFase.reduce((s,p)=>s+partidaCobrado(p),0) * peso;
   const pctCubierto = ventaRef > 0 ? Math.min((totalCubierto/ventaRef)*100, 100) : 0;
   const pctCobrado  = ventaRef > 0 ? Math.min((totalCobrado/ventaRef)*100, 100) : 0;
-  const anticipo = partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctAnticipo)||0)/100),0);
-  const parcial  = partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctParcial)||0)/100),0);
-  const finalizar= partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctFinalizar)||0)/100),0);
+  const anticipo = partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctAnticipo)||0)/100),0) * peso;
+  const parcial  = partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctParcial)||0)/100),0) * peso;
+  const finalizar= partidasFase.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctFinalizar)||0)/100),0) * peso;
 
   return (
     <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:10, marginBottom:16 }}>
@@ -443,7 +448,7 @@ export function FaseBlock({ fase, faseIdx, onChange, onDelete, onDuplicate, prod
       <div style={{ padding:"12px 18px", borderTop:`1px solid ${C.border}22`, background:C.surface, borderRadius:"0 0 10px 10px" }}>
         <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:6 }}>
           <span style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, letterSpacing:"0.08em", textTransform:"uppercase" }}>
-            Cobertura de partidas
+            Cobertura de partidas{modoTotal ? " · parte de esta fase en el total del proyecto" : ""}
           </span>
           <div style={{ display:"flex", gap:16, alignItems:"center" }}>
             <span style={{ fontFamily:FONT, fontSize:11, color:C.textMuted }}>
@@ -475,14 +480,14 @@ export function FaseBlock({ fase, faseIdx, onChange, onDelete, onDuplicate, prod
           </div>
         )}
         {partidasFase.length === 0 && (
-          <div style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, marginTop:4 }}>Sin partidas asignadas a esta fase</div>
+          <div style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, marginTop:4 }}>{modoTotal ? "Sin hitos definidos sobre el total del proyecto" : "Sin partidas asignadas a esta fase"}</div>
         )}
       </div>
     </div>
   );
 }
 
-export function PartidaRow({ partida, fases, onChange, onDelete }) {
+export function PartidaRow({ partida, fases, modoTotal, onChange, onDelete }) {
   const { C } = useTheme();
   // onChange manda solo el parche (los campos que cambiaron), nunca el objeto
   // `partida` completo — si se mandara completo, un input editado justo antes
@@ -534,14 +539,23 @@ export function PartidaRow({ partida, fases, onChange, onDelete }) {
         <input style={{...style, width:"100%"}} value={partida.concepto} onChange={e=>inp("concepto",e.target.value)} placeholder="Concepto del hito..." />
       </td>
       <td style={{ padding:"8px 6px", width:130 }}>
-        <select style={{...style, width:"100%"}} value={partida.faseId||""} onChange={e=>handleFaseChange(e.target.value)}>
-          <option value="">— Fase —</option>
-          {fases.map(f=><option key={f.id} value={f.id}>{f.nombre}</option>)}
-        </select>
+        {modoTotal ? (
+          <div style={{ display:"flex", alignItems:"center", gap:4 }}>
+            <input style={{...styleSmall, width:60, color:C.accent, fontWeight:700}} type="number" min={0} max={100} step="any"
+              value={partida.pctTotal ?? ""} onChange={e=>inp("pctTotal", e.target.value===""?"":Math.min(100,Math.max(0,Number(e.target.value))))}
+              placeholder="%" title="Porcentaje del total del proyecto que representa este hito" />
+            <span style={{ color:C.textMuted, fontSize:10 }}>% del total</span>
+          </div>
+        ) : (
+          <select style={{...style, width:"100%"}} value={partida.faseId||""} onChange={e=>handleFaseChange(e.target.value)}>
+            <option value="">— Fase —</option>
+            {fases.map(f=><option key={f.id} value={f.id}>{f.nombre}</option>)}
+          </select>
+        )}
       </td>
       <td style={{ padding:"8px 6px", width:120 }}>
         {partida.faseId ? (
-          <div style={{...style, width:"100%", boxSizing:"border-box", color:C.textMuted, cursor:"default"}} title="Se actualiza solo según el costeo de la fase">
+          <div style={{...style, width:"100%", boxSizing:"border-box", color:C.textMuted, cursor:"default"}} title={modoTotal ? "Se actualiza solo según el total del proyecto" : "Se actualiza solo según el costeo de la fase"}>
             ${monto.toLocaleString("es-CL")}
           </div>
         ) : (

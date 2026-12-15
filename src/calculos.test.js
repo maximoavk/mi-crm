@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   subtotalLinea, totalCotizacion, redondearTotal, desgloseTotal, calcItem, calcFase,
-  partidaCobrado, syncPartidasConFases, codigosPorFase,
+  partidaCobrado, syncPartidasConFases, BASE_TOTAL, totalFinalFases, codigosPorFase,
 } from "./calculos.js";
 
 describe("subtotalLinea", () => {
@@ -219,5 +219,30 @@ describe("desgloseTotal (PDF de cotización)", () => {
   it("sin IVA: subtotal de líneas y redondeo", () => {
     expect(desgloseTotal(123460, 123456)).toEqual({ neto: 123456, iva: 0, redondeo: 4 });
     expect(desgloseTotal(123460, 999)).toEqual({ neto: 123460, iva: 0, redondeo: 0 });
+  });
+});
+
+describe("partidas sobre el total del proyecto", () => {
+  const fases = [
+    { id: 1, items: [{ id: "a", tipo: "Equipos", qty: 1, costoUnitNeto: 100000, ventaUnitNeta: 100000, aplicaIVA: true }] },
+    { id: 2, items: [{ id: "b", tipo: "Equipos", qty: 1, costoUnitNeto: 300000, ventaUnitNeta: 300000, aplicaIVA: true }] },
+  ];
+  it("totalFinalFases suma todas las fases con redondeo chileno", () => {
+    expect(totalFinalFases(fases)).toBe(476000);
+  });
+  it("monto = % del total, y 25/25/50 suman el total", () => {
+    const partidas = [25, 25, 50].map((pct, i) => ({ id: i, faseId: BASE_TOTAL, pctTotal: pct, monto: 0 }));
+    const out = syncPartidasConFases(partidas, fases);
+    expect(out.map(p => p.monto)).toEqual([119000, 119000, 238000]);
+    expect(out.reduce((s, p) => s + p.monto, 0)).toBe(476000);
+  });
+  it("conserva lo cobrado cuando cambia el total", () => {
+    const [p] = syncPartidasConFases([{ faseId: BASE_TOTAL, pctTotal: 50, monto: 100, montoCobrado: 50000 }], fases);
+    expect(p.monto).toBe(238000);
+    expect(p.montoCobrado).toBe(50000);
+  });
+  it("no cambia nada si ya está al día", () => {
+    const partidas = [{ faseId: BASE_TOTAL, pctTotal: 50, monto: 238000 }];
+    expect(syncPartidasConFases(partidas, fases)).toBe(partidas);
   });
 });

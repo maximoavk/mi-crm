@@ -1,6 +1,7 @@
 import React from "react";
 import { Document, Page, View, Text, Image, StyleSheet } from "@react-pdf/renderer";
 import { EMPRESA, EMPRESA_RUT, TITULAR, datosPago } from "./shared/empresa.js";
+import { partidaCobrado, BASE_TOTAL } from "./calculos.js";
 
 export const fmt = (v) => "$" + Math.round(v || 0).toLocaleString("es-CL");
 
@@ -40,7 +41,7 @@ export const styles = StyleSheet.create({
 
 const PDF_TYPE_ORDER = { "Equipos": 0, "Ferretería": 1, "Materiales": 1, "Mano de Obra / HH": 2, "Costos Indirectos": 3 };
 
-export function FaseBlockPDF({ fase, variant, codigoPorId, sinIva }) {
+export function FaseBlockPDF({ fase, variant, codigoPorId, sinIva, partidas }) {
   const isInterno = variant === "interno";
   const sortedItems = [...(fase.items || [])].sort((a, b) => (PDF_TYPE_ORDER[a.tipo] ?? 9) - (PDF_TYPE_ORDER[b.tipo] ?? 9));
   const descColSpan = isInterno ? 6.9 : 5.5;
@@ -57,9 +58,25 @@ export function FaseBlockPDF({ fase, variant, codigoPorId, sinIva }) {
   const isAtomic = sortedItems.length <= 15;
   const titleStyle = isAtomic ? styles.faseTitle : [styles.faseTitle, { marginTop: 10 }];
 
+  // Avance de pago de la etapa (solo PDF cliente): mismo cálculo de la barra bajo la fase en el Costeo,
+  // a partir del cobrado de las partidas de pago vinculadas a esta fase.
+  const partidasFase = isInterno ? [] : (partidas || []).filter((p) => String(p.faseId) === String(fase.id));
+  const baseCobro = fase.descPct > 0 ? fase.ventaConDesc : fase.ventaBruta;
+  const montoPagado = Math.min(Math.round(baseCobro), Math.round(partidasFase.reduce((s, p) => s + partidaCobrado(p), 0)));
+  const pagadoPct = baseCobro > 0 ? Math.min(100, Math.round((montoPagado / baseCobro) * 100)) : 0;
+  const saldoFase = Math.round(baseCobro) - montoPagado;
+  const etapaPagada = pagadoPct >= 100;
+
   const body = (
     <>
-      <Text style={titleStyle}>{fase.nombre}</Text>
+      <Text style={titleStyle}>
+        {fase.nombre}
+        {pagadoPct > 0 && (
+          <Text style={{ color: etapaPagada ? "#4ade80" : "#fbbf24" }}>
+            {etapaPagada ? "   ✓ ETAPA PAGADA (100%)" : `   ● ${pagadoPct}% PAGADO`}
+          </Text>
+        )}
+      </Text>
       <View style={styles.tr} wrap={false}>
         <Text style={[styles.th, { flex: 0.6 }]}>COD</Text>
         <Text style={[styles.th, { flex: 2.2 }]}>DESCRIPCIÓN</Text>
@@ -118,13 +135,38 @@ export function FaseBlockPDF({ fase, variant, codigoPorId, sinIva }) {
           </View>
         </>
       )}
+      {pagadoPct > 0 && (
+        <View style={[styles.descRow, { backgroundColor: etapaPagada ? "#dcfce7" : "#fef3c7" }]} wrap={false}>
+          <Text style={{ flex: totalColSpan, padding: 3, fontWeight: 700, color: etapaPagada ? "#166534" : "#92400e" }}>
+            {etapaPagada ? "ETAPA PAGADA" : `PAGADO ${pagadoPct}% (saldo pendiente ${fmt(saldoFase)})`}
+          </Text>
+          <Text style={{ flex: 0.9, textAlign: "right", padding: 3, fontWeight: 700, color: etapaPagada ? "#166534" : "#b45309" }}>
+            {fmt(montoPagado)}
+          </Text>
+        </View>
+      )}
     </>
   );
 
   return isAtomic ? <View style={styles.faseBlock} wrap={false}>{body}</View> : body;
 }
 
-export function CosteoInternoDoc({ proyecto, fasesCalc, codigosPorFaseArr, totales, logoDataUri }) {
+export function CosteoInternoDoc({ proyecto, fasesCalc, codigosPorFaseArr, totales, partidas, logoDataUri }) {
+  // Control de partidas de pago (conciliación): una fila por hito, con su base (fase o % del total).
+  const hitos = (partidas || []).map((p) => {
+    const monto = Math.round(Number(p.monto) || 0);
+    const cobrado = Math.round(partidaCobrado(p));
+    const fase = (fasesCalc || []).find((f) => String(f.id) === String(p.faseId));
+    return {
+      id: p.id, concepto: p.concepto || "Hito",
+      base: p.faseId === BASE_TOTAL ? `${Number(p.pctTotal) || 0}% del total del proyecto` : (fase ? fase.nombre : "Sin fase"),
+      monto, cobrado, saldo: monto - cobrado,
+      ant: (monto * (Number(p.pctAnticipo) || 0)) / 100,
+      par: (monto * (Number(p.pctParcial) || 0)) / 100,
+      fin: (monto * (Number(p.pctFinalizar) || 0)) / 100,
+    };
+  });
+  const hSum = (k) => hitos.reduce((s, h) => s + h[k], 0);
   return (
     <Document>
       <Page size="A4" orientation="landscape" style={styles.page} wrap>
@@ -165,6 +207,42 @@ export function CosteoInternoDoc({ proyecto, fasesCalc, codigosPorFaseArr, total
             <View style={[styles.card, { borderWidth: 2, borderColor: "#00C2FF" }]}><Text style={styles.cardLabel}>VENTA c/IVA</Text><Text style={styles.cardValue}>{fmt(totales.ventaBruta)}</Text></View>
           )}
         </View>
+        {hitos.length > 0 && (
+          <View style={{ marginTop: 12 }} wrap={false}>
+            <Text style={{ fontSize: 11, fontWeight: 700, marginBottom: 6 }}>Control de Partidas de Pago</Text>
+            <View style={styles.tr}>
+              <Text style={[styles.th, { flex: 2.4, textAlign: "left" }]}>HITO</Text>
+              <Text style={[styles.th, { flex: 2, textAlign: "left" }]}>BASE</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right" }]}>MONTO</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right", color: "#3b82f6" }]}>ANTICIPO</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right", color: "#10b981" }]}>PARCIAL</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right", color: "#f59e0b" }]}>FINALIZAR</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right", color: "#0891b2" }]}>COBRADO</Text>
+              <Text style={[styles.th, { flex: 1.1, textAlign: "right" }]}>SALDO</Text>
+            </View>
+            {hitos.map((h) => (
+              <View key={h.id} style={styles.tr}>
+                <Text style={[styles.td, { flex: 2.4 }]}>{h.concepto}</Text>
+                <Text style={[styles.td, { flex: 2 }]}>{h.base}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right" }]}>{fmt(h.monto)}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right", color: "#3b82f6" }]}>{h.ant > 0 ? fmt(h.ant) : "-"}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right", color: "#10b981" }]}>{h.par > 0 ? fmt(h.par) : "-"}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right", color: "#f59e0b" }]}>{h.fin > 0 ? fmt(h.fin) : "-"}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right", color: "#0891b2" }]}>{h.cobrado > 0 ? fmt(h.cobrado) : "-"}</Text>
+                <Text style={[styles.td, { flex: 1.1, textAlign: "right", color: h.saldo > 0 ? "#b45309" : "#10b981" }]}>{h.saldo > 0 ? fmt(h.saldo) : "Saldado"}</Text>
+              </View>
+            ))}
+            <View style={styles.subtotalRow}>
+              <Text style={{ flex: 4.4, padding: 3 }}>TOTAL</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3 }}>{fmt(hSum("monto"))}</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3, color: "#3b82f6" }}>{fmt(hSum("ant"))}</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3, color: "#10b981" }}>{fmt(hSum("par"))}</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3, color: "#f59e0b" }}>{fmt(hSum("fin"))}</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3, color: "#0891b2" }}>{fmt(hSum("cobrado"))}</Text>
+              <Text style={{ flex: 1.1, textAlign: "right", padding: 3 }}>{fmt(hSum("saldo"))}</Text>
+            </View>
+          </View>
+        )}
         <View style={{ position: "absolute", bottom: 10, left: 24 }} fixed>
           <Text style={{ fontSize: 6, color: "#0ea5e9" }}>CLAUDE ERP</Text>
           <Text style={{ fontSize: 8, fontWeight: 900, color: "#0f172a" }}>Polygonos 360</Text>
@@ -179,6 +257,28 @@ export function CosteoClienteDoc({ proyecto, fasesCalc, codigosPorFaseArr, total
   const tAnticipo = (partidas || []).reduce((s, p) => s + (Number(p.monto || 0) * (Number(p.pctAnticipo) || 0)) / 100, 0);
   const tParcial = (partidas || []).reduce((s, p) => s + (Number(p.monto || 0) * (Number(p.pctParcial) || 0)) / 100, 0);
   const tFinalizar = (partidas || []).reduce((s, p) => s + (Number(p.monto || 0) * (Number(p.pctFinalizar) || 0)) / 100, 0);
+
+  // Resumen de pagos (mismo cálculo que el avance bajo cada fase del Costeo).
+  // Con hitos sobre el total del proyecto, cada hito es una fila; las etapas
+  // solo aparecen si tienen partidas propias.
+  const hitosTotal = (partidas || []).filter((p) => p.faseId === BASE_TOTAL);
+  const filaResumen = (id, nombre, base, cobrado) => {
+    const pagado = Math.min(base, Math.round(cobrado));
+    return { id, nombre, base, pagado, pendiente: base - pagado, pct: base > 0 ? Math.round((pagado / base) * 100) : 0 };
+  };
+  const resumenEtapas = fasesCalc
+    .filter((f) => hitosTotal.length === 0 || (partidas || []).some((p) => String(p.faseId) === String(f.id)))
+    .map((f) => filaResumen(
+      f.id, f.nombre, Math.round(f.descPct > 0 ? f.ventaConDesc : f.ventaBruta),
+      (partidas || []).filter((p) => String(p.faseId) === String(f.id)).reduce((s, p) => s + partidaCobrado(p), 0),
+    ));
+  const resumenHitos = hitosTotal.map((p) => filaResumen(p.id, `${p.concepto || "Hito"} (${Number(p.pctTotal) || 0}% del total)`, Math.round(Number(p.monto) || 0), partidaCobrado(p)));
+  const resumenPagos = [...resumenEtapas, ...resumenHitos];
+  const rTotal = resumenPagos.reduce((s, r) => s + r.base, 0);
+  const rPagado = resumenPagos.reduce((s, r) => s + r.pagado, 0);
+  const rPendiente = rTotal - rPagado;
+  const rPct = rTotal > 0 ? Math.round((rPagado / rTotal) * 100) : 0;
+  const hayPagos = rPagado > 0;
 
   return (
     <Document>
@@ -198,7 +298,7 @@ export function CosteoClienteDoc({ proyecto, fasesCalc, codigosPorFaseArr, total
           <Text style={{ fontSize: 8 }}>RUT: {proyecto.clienteRut || ""}</Text>
         </View>
         {fasesCalc.map((f, fi) => (
-          <FaseBlockPDF key={f.id} fase={f} variant="cliente" codigoPorId={codigosPorFaseArr[fi]} sinIva={sinIva} />
+          <FaseBlockPDF key={f.id} fase={f} variant="cliente" codigoPorId={codigosPorFaseArr[fi]} sinIva={sinIva} partidas={partidas} />
         ))}
         <View style={styles.cardsRow} wrap={false}>
           <View style={styles.card}><Text style={styles.cardLabel}>TOTAL NETO</Text><Text style={styles.cardValue}>{fmt(totales.ventaNeta)}</Text></View>
@@ -237,7 +337,7 @@ export function CosteoClienteDoc({ proyecto, fasesCalc, codigosPorFaseArr, total
               const m = Number(p.monto || 0), a = (m * (Number(p.pctAnticipo) || 0)) / 100, pa = (m * (Number(p.pctParcial) || 0)) / 100, fi = (m * (Number(p.pctFinalizar) || 0)) / 100;
               return (
                 <View key={p.id} style={styles.tr} wrap={false}>
-                  <Text style={[styles.td, { flex: 3 }]}>{p.concepto || ""}</Text>
+                  <Text style={[styles.td, { flex: 3 }]}>{p.concepto || ""}{p.faseId === BASE_TOTAL ? ` (${Number(p.pctTotal) || 0}% del total)` : ""}</Text>
                   <Text style={[styles.td, { flex: 1.2, textAlign: "right" }]}>{fmt(m)}</Text>
                   <Text style={[styles.td, { flex: 1.2, textAlign: "right", color: "#3b82f6" }]}>{a > 0 ? fmt(a) : "-"}</Text>
                   <Text style={[styles.td, { flex: 1.2, textAlign: "right", color: "#10b981" }]}>{pa > 0 ? fmt(pa) : "-"}</Text>
@@ -253,6 +353,34 @@ export function CosteoClienteDoc({ proyecto, fasesCalc, codigosPorFaseArr, total
               <Text style={{ flex: 1.2, textAlign: "right", padding: 3, color: "#f59e0b" }}>{fmt(tFinalizar)}</Text>
             </View>
           </>
+        )}
+        {hayPagos && (
+          <View style={{ marginTop: 12 }} wrap={false}>
+            <Text style={{ fontSize: 11, fontWeight: 700, marginBottom: 6 }}>{hitosTotal.length > 0 ? "Resumen de Pagos" : "Resumen de Pagos por Etapa"}</Text>
+            <View style={styles.tr}>
+              <Text style={[styles.th, { flex: 3, textAlign: "left" }]}>{hitosTotal.length > 0 ? "HITO / ETAPA" : "ETAPA"}</Text>
+              <Text style={[styles.th, { flex: 1.2, textAlign: "right" }]}>TOTAL</Text>
+              <Text style={[styles.th, { flex: 1.2, textAlign: "right", color: "#10b981" }]}>PAGADO</Text>
+              <Text style={[styles.th, { flex: 0.7, textAlign: "right" }]}>%</Text>
+              <Text style={[styles.th, { flex: 1.2, textAlign: "right", color: "#f59e0b" }]}>PENDIENTE</Text>
+            </View>
+            {resumenPagos.map((r) => (
+              <View key={r.id} style={styles.tr}>
+                <Text style={[styles.td, { flex: 3 }]}>{r.nombre}</Text>
+                <Text style={[styles.td, { flex: 1.2, textAlign: "right" }]}>{fmt(r.base)}</Text>
+                <Text style={[styles.td, { flex: 1.2, textAlign: "right", color: "#10b981" }]}>{r.pagado > 0 ? fmt(r.pagado) : "-"}</Text>
+                <Text style={[styles.td, { flex: 0.7, textAlign: "right" }]}>{r.pct}%</Text>
+                <Text style={[styles.td, { flex: 1.2, textAlign: "right", color: r.pendiente > 0 ? "#f59e0b" : "#10b981" }]}>{r.pendiente > 0 ? fmt(r.pendiente) : "Pagada"}</Text>
+              </View>
+            ))}
+            <View style={styles.subtotalRow}>
+              <Text style={{ flex: 3, padding: 3 }}>TOTAL</Text>
+              <Text style={{ flex: 1.2, textAlign: "right", padding: 3 }}>{fmt(rTotal)}</Text>
+              <Text style={{ flex: 1.2, textAlign: "right", padding: 3, color: "#10b981" }}>{fmt(rPagado)}</Text>
+              <Text style={{ flex: 0.7, textAlign: "right", padding: 3 }}>{rPct}%</Text>
+              <Text style={{ flex: 1.2, textAlign: "right", padding: 3, color: "#f59e0b" }}>{fmt(rPendiente)}</Text>
+            </View>
+          </View>
         )}
         <View style={{ marginTop: 16, borderTopWidth: 1, borderTopColor: "#e2e8f0", paddingTop: 8 }} wrap={false}>
           <Text style={{ fontSize: 8, fontWeight: 700, marginBottom: 3 }}>Datos de Pago</Text>

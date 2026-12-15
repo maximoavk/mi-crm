@@ -1,9 +1,9 @@
 // ── COSTEO DE PROYECTOS ──────────────────────────────────────────────────────
 import React, { useState, useEffect } from "react";
-import { supabase } from "../supabaseClient.js";
+import { supabase, must } from "../supabaseClient.js";
 import { mapCosteo, mapCosteoToDb } from "./mappers.js";
 import { mapProduct } from "../shared/mappers.js";
-import { syncPartidasConFases, calcFase, redondearTotal, partidaCobrado, codigosPorFase, IVA, totalCotizacion } from "../calculos.js";
+import { syncPartidasConFases, BASE_TOTAL, calcFase, redondearTotal, partidaCobrado, codigosPorFase, IVA, totalCotizacion } from "../calculos.js";
 import { FONT_DISPLAY, FONT_BODY as FONT, FONT_NUM } from "../theme.js";
 import { useTheme } from "../shared/useTheme.js";
 import { LOGO_PRINT } from "../shared/assets.js";
@@ -14,6 +14,7 @@ import { HistorialCambiosTab } from "./HistorialCambios.jsx";
 import { DesignProjectsPanel } from "../design/DesignProjectsPanel.jsx";
 import { PdfPreviewModal } from "../shared/ui.jsx";
 import { codigoProyecto, numeroParaCotizacion } from "./correlativo.js";
+import { lineasHito, porcentajesPago, formaPagoDesdePartidas } from "./hitosCotizacion.js";
 import { IconCamaraCCTV as IconCCTVPlan, IconDiagramaCambios } from "../shared/icons/CustomIcons.jsx";
 
 // La librería de PDF pesa ~1,5 MB: se carga recién al generar un PDF.
@@ -44,6 +45,9 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
   const [versionSavedNum, setVersionSavedNum] = useState(null);
   const [search, setSearch] = useState("");
   const [pdfPreviewUrl, setPdfPreviewUrl] = useState(null);
+  // Vista de partidas: "fases" (cada hito sobre una fase) o "total" (hitos como % del total del proyecto).
+  // null = automática según las partidas que ya existan.
+  const [vistaPartidasSel, setVistaPartidasSel] = useState(null);
   const [saveStatus, setSaveStatus] = useState("idle"); // idle | saving | saved
   const [localBackup, setLocalBackup] = useState(null); // proyectos sin sincronizar de este navegador
   const [importing, setImporting] = useState(false);
@@ -202,7 +206,9 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
   };
 
   const addPartida = () => {
-    const p = { id: Date.now(), concepto:"", faseId:"", monto:0, pctAnticipo:50, pctParcial:0, pctFinalizar:50, pctAvance:0, montoCobrado:0 };
+    const p = vistaPartidas==="total"
+      ? { id: Date.now(), concepto:"", faseId:BASE_TOTAL, pctTotal:0, monto:0, pctAnticipo:100, pctParcial:0, pctFinalizar:0, pctAvance:0, montoCobrado:0 }
+      : { id: Date.now(), concepto:"", faseId:"", monto:0, pctAnticipo:50, pctParcial:0, pctFinalizar:50, pctAvance:0, montoCobrado:0 };
     updateProyecto({ ...proyecto, partidas:[...(proyecto.partidas||[]),p] });
   };
   // Recibe un parche (solo los campos que cambiaron), no el objeto completo —
@@ -239,11 +245,17 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
 
   // Totales partidas
   const partidas = proyecto?.partidas||[];
-  const totalPartidas = partidas.reduce((s,p)=>s+Number(p.monto),0);
-  const totalAnticipo = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctAnticipo)||0)/100),0);
-  const totalParcial = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctParcial)||0)/100),0);
-  const totalFinalizar = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctFinalizar)||0)/100),0);
-  const totalCobrado = partidas.reduce((s,p)=>s+partidaCobrado(p),0);
+  const partidasTotal = partidas.filter(p=>p.faseId===BASE_TOTAL);
+  const partidasFases = partidas.filter(p=>p.faseId!==BASE_TOTAL);
+  const vistaPartidas = vistaPartidasSel ?? (partidasTotal.length>0 && partidasFases.length===0 ? "total" : "fases");
+  const partidasVisibles = vistaPartidas==="total" ? partidasTotal : partidasFases;
+  const sumaPctTotal = partidasTotal.reduce((s,p)=>s+(Number(p.pctTotal)||0),0);
+  // Los totales suman solo los hitos de la vista activa, para no duplicar montos si quedan hitos en la otra.
+  const totalPartidas = partidasVisibles.reduce((s,p)=>s+Number(p.monto),0);
+  const totalAnticipo = partidasVisibles.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctAnticipo)||0)/100),0);
+  const totalParcial = partidasVisibles.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctParcial)||0)/100),0);
+  const totalFinalizar = partidasVisibles.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctFinalizar)||0)/100),0);
+  const totalCobrado = partidasVisibles.reduce((s,p)=>s+partidaCobrado(p),0);
   const totalSaldo = totalPartidas - totalCobrado;
   const saldoPct = totalPartidas > 0 ? Math.round((totalSaldo/totalPartidas)*100) : 0;
 
@@ -365,7 +377,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
     const [{ pdf }, { fetchImageAsDataUri, CosteoInternoDoc }] = await cargarPdfCosteo();
     let logoDataUri = null;
     try { logoDataUri = await fetchImageAsDataUri(LOGO_PRINT); } catch { /* el documento se genera igual, sin logo */ }
-    const blob = await pdf(<CosteoInternoDoc proyecto={proyecto} fasesCalc={fases} codigosPorFaseArr={codigosPorFaseArr} totales={totales} logoDataUri={logoDataUri} />).toBlob();
+    const blob = await pdf(<CosteoInternoDoc proyecto={proyecto} fasesCalc={fases} codigosPorFaseArr={codigosPorFaseArr} totales={totales} partidas={partidasVisibles} logoDataUri={logoDataUri} />).toBlob();
     const url = URL.createObjectURL(blob);
     setPdfPreviewUrl(url);
   };
@@ -388,7 +400,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
     const [{ pdf }, { fetchImageAsDataUri, CosteoClienteDoc }] = await cargarPdfCosteo();
     let logoDataUri = null;
     try { logoDataUri = await fetchImageAsDataUri(LOGO_PRINT); } catch { /* el documento se genera igual, sin logo */ }
-    const blob = await pdf(<CosteoClienteDoc proyecto={proyecto} fasesCalc={fases} codigosPorFaseArr={codigosPorFaseArr} totales={totales} partidas={proyecto.partidas || []} logoDataUri={logoDataUri} sinIva={sinIva} />).toBlob();
+    const blob = await pdf(<CosteoClienteDoc proyecto={proyecto} fasesCalc={fases} codigosPorFaseArr={codigosPorFaseArr} totales={totales} partidas={partidasVisibles} logoDataUri={logoDataUri} sinIva={sinIva} />).toBlob();
     const url = URL.createObjectURL(blob);
     setPdfPreviewUrl(url);
   };
@@ -424,20 +436,15 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
   const generarCotizacion = async () => {
     setGenSaving(true);
     const fases = (proyecto.fases||[]).map(calcFase);
-    const partidas = proyecto.partidas||[];
+    const partidas = partidasVisibles; // solo los hitos de la vista activa (fases o total del proyecto)
     const totalVentaNeta = fases.reduce((s,f)=>s+f.ventaNeta,0);
     const totalBruto     = fases.reduce((s,f)=>s+f.ventaBruta,0);
     const totalBrutoFinal= fases.reduce((s,f)=>s+f.ventaConDesc,0); // con descuentos de fase
-    const totalAnt = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctAnticipo)||0)/100),0);
-    const totalPar = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctParcial)||0)/100),0);
-    const totalFin = partidas.reduce((s,p)=>s+(Number(p.monto)*(Number(p.pctFinalizar)||0)/100),0);
     // Usar totalBrutoFinal como base — las partidas tienen montos post-descuento
     const pctBase = totalBrutoFinal>0 ? totalBrutoFinal : totalBruto;
-    const pctAnt = pctBase>0?Math.round(totalAnt/pctBase*100):0;
-    const pctPar = pctBase>0?Math.round(totalPar/pctBase*100):0;
-    const pctFin = pctBase>0?Math.round(totalFin/pctBase*100):0;
+    const { pctAnt, pctPar, pctFin } = porcentajesPago(partidas, pctBase);
     // Mapear al valor estándar del dropdown del QuoteEditor
-    const formaPago = partidas.length > 0 ? "Según partidas" : "A convenir";
+    const formaPago = formaPagoDesdePartidas(partidas);
     // Si ningún ítem del proyecto lleva IVA (checkbox "Aplica IVA" desmarcado
     // en todas las categorías), la cotización se genera en la serie SIN en vez
     // de COT — para no tener que ir a sacarle el IVA a mano en el Cotizador.
@@ -524,20 +531,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
         subtotal:Math.round(totalBrutoFinal), orden: ordenCounter++ });
     }
     // Hitos de pago al final como sección separada
-    if(partidas.length>0) {
-      lineas = [...lineas, ...partidas.map((p,pi)=>({
-        quote_id:savedQuote.id, product_id:null,
-        codigo:`${sapBase}-P${String(pi+1).padStart(2,"0")}`,
-        descripcion:p.concepto||"Hito de pago", cantidad:1,
-        precio_unitario:Number(p.monto)||0, descuento:0, tipo_linea:"hito",
-        hito:[
-          p.pctAnticipo>0  ? `${p.pctAnticipo}% Anticipo (día 0)` : null,
-          p.pctParcial>0   ? `${p.pctParcial}% Avance${Number(p.diasParcial)>0 ? ` (${p.diasParcial} días)` : ``}` : null,
-          p.pctFinalizar>0 ? `${p.pctFinalizar}% Final${Number(p.diasFinalizar)>0 ? ` (${p.diasFinalizar} días)` : ``}` : null,
-        ].filter(Boolean).join(" · "),
-        subtotal:Number(p.monto)||0, orden: ordenCounter++,
-      }))];
-    }
+    if(partidas.length>0) lineas = [...lineas, ...lineasHito(partidas, savedQuote.id, sapBase, ordenCounter)];
     if(lineas.length>0) await supabase.from("quote_lines").insert(lineas);
     setQuoteMap(prev=>({ ...prev, [savedQuote.id]: { numero:savedQuote.numero, serie:savedQuote.serie||"COT" } }));
     updateProyecto({ ...proyecto, cotizacion: String(nextNum), cotizacionId: savedQuote.id });
@@ -556,13 +550,14 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
     setSyncLoading(true);
     setSyncDone(false);
     const [{ data: cotRow }, { data: lineRows }] = await Promise.all([
-      supabase.from("cotizaciones").select("id,numero,total,aplica_iva").eq("id",proyecto.cotizacionId).single(),
+      supabase.from("cotizaciones").select("id,numero,total,aplica_iva,forma_pago").eq("id",proyecto.cotizacionId).single(),
       supabase.from("quote_lines").select("*").eq("quote_id",proyecto.cotizacionId).order("orden"),
     ]);
     setSyncLoading(false);
     if(!cotRow){ alert("No se pudo cargar la cotización enlazada — puede haber sido eliminada."); return; }
     const sapBase = `POL-${String(cotRow.numero).padStart(4,"0")}`;
     const itemLines = (lineRows||[]).filter(l=>l.tipo_linea!=="hito");
+    const hitosActuales = (lineRows||[]).filter(l=>l.tipo_linea==="hito");
     const isFaseMode = itemLines.some(l=>/-F\d+$/.test(l.codigo||""));
     const fases = fasesCalc;
     let rows;
@@ -590,21 +585,47 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
     }
     const netoNuevo = Math.round(rows.reduce((s,r)=>s+r.nuevo,0));
     const totalNuevo = totalCotizacion(netoNuevo, cotRow.aplica_iva).total;
-    setSyncPreview({ rows, totalActual:Number(cotRow.total)||0, totalNuevo, cotId:cotRow.id });
+    // Condiciones de pago: los hitos de la cotización se reemplazan por las partidas de la vista activa.
+    const ordenInicio = (lineRows||[]).filter(l=>l.tipo_linea!=="hito").reduce((m,l)=>Math.max(m,Number(l.orden)||0),-1) + 1;
+    const hitosNuevos = lineasHito(partidasVisibles, cotRow.id, sapBase, ordenInicio);
+    const pagoNuevo = formaPagoDesdePartidas(partidasVisibles, cotRow.forma_pago || "A convenir");
+    const { pctAnt } = porcentajesPago(partidasVisibles, netoNuevo);
+    setSyncPreview({ rows, totalActual:Number(cotRow.total)||0, totalNuevo, cotId:cotRow.id,
+      hitosActuales: hitosActuales.map(h=>({ descripcion:h.descripcion, subtotal:Number(h.subtotal)||0 })),
+      hitosNuevos, formaPagoActual: cotRow.forma_pago || "", formaPagoNueva: pagoNuevo, pctAnticipoNuevo: pctAnt });
     setSyncModal(true);
   };
 
   const applySync = async () => {
     if(!syncPreview) return;
     setSyncSaving(true);
-    const updates = syncPreview.rows.filter(r=>r.lineaId);
-    await Promise.all(updates.map(r=>
-      supabase.from("quote_lines").update({ precio_unitario:r.precioNuevo, descuento:r.descNuevo, subtotal:r.nuevo }).eq("id",r.lineaId)
-    ));
-    await supabase.from("cotizaciones").update({ total:syncPreview.totalNuevo }).eq("id", syncPreview.cotId);
-    await saveVersion(codProyecto?.codigo || null, "Sincronizado con cotización");
+    try {
+      const updates = syncPreview.rows.filter(r=>r.lineaId);
+      await Promise.all(updates.map(r=>
+        must(supabase.from("quote_lines").update({ precio_unitario:r.precioNuevo, descuento:r.descNuevo, subtotal:r.nuevo }).eq("id",r.lineaId))
+      ));
+      // Hitos de pago: se reemplazan por los de las partidas actuales. Si la
+      // inserción falla, se restauran los anteriores (nunca queda sin condiciones).
+      if(syncPreview.hitosNuevos.length>0 || syncPreview.hitosActuales.length>0) {
+        const previos = await must(supabase.from("quote_lines").select("*").eq("quote_id",syncPreview.cotId).eq("tipo_linea","hito"));
+        await must(supabase.from("quote_lines").delete().eq("quote_id",syncPreview.cotId).eq("tipo_linea","hito"));
+        if(syncPreview.hitosNuevos.length>0) {
+          const { error } = await supabase.from("quote_lines").insert(syncPreview.hitosNuevos);
+          if(error) {
+            if(previos.length>0) await supabase.from("quote_lines").insert(previos);
+            throw error;
+          }
+        }
+      }
+      const cambios = { total:syncPreview.totalNuevo };
+      if(syncPreview.hitosNuevos.length>0) { cambios.forma_pago = syncPreview.formaPagoNueva; cambios.pct_anticipo = syncPreview.pctAnticipoNuevo; }
+      await must(supabase.from("cotizaciones").update(cambios).eq("id", syncPreview.cotId));
+      await saveVersion(codProyecto?.codigo || null, "Sincronizado con cotización");
+      setSyncDone(true);
+    } catch(e) {
+      alert("No se pudo sincronizar la cotización: "+(e?.message||e));
+    }
     setSyncSaving(false);
-    setSyncDone(true);
   };
 
   return (
@@ -670,7 +691,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
                   })()}
                   <div style={{ fontFamily:FONT, fontSize:11, color:C.textMuted, marginTop:4 }}>
                     {genTipo==="fases"
-                      ? `${(proyecto.fases||[]).length} línea(s) por fase + ${(proyecto.partidas||[]).length} hito(s) de pago`
+                      ? `${(proyecto.fases||[]).length} línea(s) por fase + ${partidasVisibles.length} hito(s) de pago`
                       : `1 línea total + ${(proyecto.partidas||[]).length} hito(s) de pago`}
                   </div>
                 </div>
@@ -710,7 +731,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
               <>
                 <div style={{ fontFamily:FONT_DISPLAY, fontSize:16, fontWeight:700, color:C.text, marginBottom:4 }}>Sincronizar con cotización</div>
                 <div style={{ fontFamily:FONT, fontSize:12, color:C.textMuted, marginBottom:16 }}>
-                  Se actualiza el precio de cada línea al valor recalculado del costeo. No se tocan los hitos de pago ni se crean líneas nuevas.
+                  Se actualiza el precio de cada línea al valor recalculado del costeo y las condiciones de pago de la cotización quedan según las partidas actuales.
                 </div>
                 <div style={{ display:"flex", flexDirection:"column", gap:8, marginBottom:16 }}>
                   {syncPreview.rows.map((r,i)=>(
@@ -732,6 +753,26 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
                     </div>
                   ))}
                 </div>
+                {(syncPreview.hitosNuevos.length>0 || syncPreview.hitosActuales.length>0) && (
+                  <div style={{ background:C.card, borderRadius:8, padding:"10px 12px", marginBottom:16, border:`1px solid ${C.border}` }}>
+                    <div style={{ fontFamily:FONT, fontSize:11, color:C.textMuted, textTransform:"uppercase", letterSpacing:"0.08em", marginBottom:6 }}>Condiciones de pago</div>
+                    <div style={{ fontFamily:FONT, fontSize:11, color:C.textMuted, marginBottom:6 }}>
+                      Forma de pago: {syncPreview.formaPagoActual && syncPreview.formaPagoActual!==syncPreview.formaPagoNueva && <span style={{ textDecoration:"line-through" }}>{syncPreview.formaPagoActual} </span>}
+                      <strong style={{ color:C.text }}>{syncPreview.hitosNuevos.length>0 ? syncPreview.formaPagoNueva : (syncPreview.formaPagoActual||"—")}</strong>
+                    </div>
+                    {syncPreview.hitosNuevos.length>0 ? syncPreview.hitosNuevos.map((h,i)=>(
+                      <div key={i} style={{ display:"flex", justifyContent:"space-between", gap:8, fontFamily:FONT, fontSize:11, color:C.text, padding:"3px 0" }}>
+                        <span style={{ minWidth:0 }}>{h.descripcion}{h.hito ? <span style={{ color:C.textMuted }}> · {h.hito}</span> : null}</span>
+                        <strong style={{ flexShrink:0 }}>{fmt(h.subtotal)}</strong>
+                      </div>
+                    )) : (
+                      <div style={{ fontFamily:FONT, fontSize:11, color:C.yellow }}>⚠ No hay partidas en la vista activa: se conservan los hitos actuales de la cotización ({syncPreview.hitosActuales.length}).</div>
+                    )}
+                    {syncPreview.hitosActuales.length>0 && syncPreview.hitosNuevos.length>0 && (
+                      <div style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, marginTop:6 }}>Reemplaza {syncPreview.hitosActuales.length} hito(s) anterior(es) de la cotización.</div>
+                    )}
+                  </div>
+                )}
                 <div style={{ background:C.card, borderRadius:8, padding:"10px 14px", marginBottom:20, display:"flex", justifyContent:"space-between", alignItems:"center" }}>
                   <span style={{ fontFamily:FONT, fontSize:11, color:C.textMuted, textTransform:"uppercase", letterSpacing:"0.08em" }}>Total cotización</span>
                   <div style={{ textAlign:"right" }}>
@@ -926,7 +967,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
 
           {/* Fases */}
           {fasesCalc.map((f,fi)=>(
-            <FaseBlock key={f.id} fase={f} faseIdx={fi} onChange={updateFase} onDelete={()=>deleteFase(f.id)} onDuplicate={()=>duplicateFase(f)} productos={productos} partidas={partidas}
+            <FaseBlock key={f.id} fase={f} faseIdx={fi} onChange={updateFase} onDelete={()=>deleteFase(f.id)} onDuplicate={()=>duplicateFase(f)} productos={productos} partidas={partidas} modoTotal={vistaPartidas==="total"} totalProyecto={totalVentaFinal}
               onOpenProducto={onOpenProducto ? (productId)=>onOpenProducto(productId, selected) : undefined}
               onFichaGuardada={(id, url)=>setProductos(prev=>prev.map(p=>String(p.id)===String(id)?{...p, fichaUrl:url}:p))} />
           ))}
@@ -938,6 +979,25 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
 
       {page==="partidas" && (
         <>
+          {/* Base de las partidas: por fase o sobre el total del proyecto */}
+          <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap", marginBottom:16, background:C.card, border:`1px solid ${C.border}`, borderRadius:10, padding:"10px 14px" }}>
+            <label htmlFor="partidas-base" style={{ fontFamily:FONT, fontSize:11, color:C.textMuted }}>Partidas calculadas sobre:</label>
+            <select id="partidas-base" value={vistaPartidas} onChange={e=>setVistaPartidasSel(e.target.value)}
+              style={{ background:"transparent", border:`1px solid ${C.border}`, borderRadius:6, color:C.text, fontFamily:FONT, fontSize:12, padding:"5px 8px" }}>
+              <option value="fases">Fases (un hito por fase)</option>
+              <option value="total">Total del proyecto ({"$"+totalVentaFinal.toLocaleString("es-CL")})</option>
+            </select>
+            {vistaPartidas==="total" && (
+              <span style={{ fontFamily:FONT, fontSize:11, color: Math.round(sumaPctTotal*100)===10000 ? C.green : "#f59e0b" }}>
+                Suma de hitos: <strong>{Math.round(sumaPctTotal*10)/10}%</strong> del total{Math.round(sumaPctTotal*100)===10000 ? " ✓" : " (debería sumar 100%)"}
+              </span>
+            )}
+            {(vistaPartidas==="total" ? partidasFases : partidasTotal).length>0 && (
+              <span style={{ fontFamily:FONT, fontSize:11, color:"#f59e0b" }}>
+                ⚠ Hay {(vistaPartidas==="total" ? partidasFases : partidasTotal).length} hito(s) en la otra vista que no se incluyen en estos totales (cámbialos con el combo o bórralos).
+              </span>
+            )}
+          </div>
           {/* Totales partidas */}
           <div style={{ display:"flex", gap:12, marginBottom:24, flexWrap:"wrap" }}>
             <TotBox label="Anticipo Total" value={totalAnticipo} color={C.accent} sub={`${totalPartidas>0?(totalAnticipo/totalPartidas*100).toFixed(0):0}% del total`} />
@@ -952,7 +1012,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
               <thead>
                 <tr style={{ borderBottom:`1px solid ${C.border}`, background:C.surface }}>
                   <th style={{ textAlign:"left", fontFamily:FONT, fontSize:10, color:C.textMuted, padding:"10px 8px", letterSpacing:"0.08em" }}>CONCEPTO / HITO</th>
-                  <th style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, padding:"10px 8px", letterSpacing:"0.08em" }}>FASE</th>
+                  <th style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, padding:"10px 8px", letterSpacing:"0.08em" }}>{vistaPartidas==="total" ? "% DEL TOTAL" : "FASE"}</th>
                   <th style={{ fontFamily:FONT, fontSize:10, color:C.textMuted, padding:"10px 8px", letterSpacing:"0.08em" }}>MONTO</th>
                   <th style={{ fontFamily:FONT, fontSize:10, color:C.accent, padding:"10px 8px", letterSpacing:"0.08em" }}>% ANT. / días</th>
                   <th style={{ fontFamily:FONT, fontSize:10, color:C.accent, padding:"10px 8px", letterSpacing:"0.08em", textAlign:"right" }}>$ ANTICIPO</th>
@@ -967,8 +1027,8 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
                 </tr>
               </thead>
               <tbody>
-                {partidas.map((p,i)=>(
-                  <PartidaRow key={p.id} partida={p} fases={proyecto.fases||[]} onChange={updatePartida} onDelete={()=>deletePartida(p.id)} />
+                {partidasVisibles.map((p,i)=>(
+                  <PartidaRow key={p.id} partida={p} fases={proyecto.fases||[]} modoTotal={vistaPartidas==="total"} onChange={updatePartida} onDelete={()=>deletePartida(p.id)} />
                 ))}
               </tbody>
               <tfoot>
@@ -983,7 +1043,7 @@ export function CosteoView({ contacts, openId, onOpenIdHandled, onOpenDesign, on
                   <td style={{ padding:"10px 8px", fontFamily:FONT, fontSize:12, fontWeight:700, color:"#f59e0b", textAlign:"right" }}>${totalFinalizar.toLocaleString("es-CL")}</td>
                   <td style={{ padding:"10px 8px", fontFamily:FONT, fontSize:13, fontWeight:700, color:C.accent, textAlign:"right" }}>${totalPartidas.toLocaleString("es-CL")}</td>
                   <td></td>
-                  <td style={{ padding:"10px 8px", fontFamily:FONT, fontSize:13, fontWeight:700, color:"#22d3ee", textAlign:"right" }}>${Math.round(partidas.reduce((s,p)=>s+partidaCobrado(p),0)).toLocaleString("es-CL")}</td>
+                  <td style={{ padding:"10px 8px", fontFamily:FONT, fontSize:13, fontWeight:700, color:"#22d3ee", textAlign:"right" }}>${Math.round(totalCobrado).toLocaleString("es-CL")}</td>
                   <td></td>
                 </tr>
               </tfoot>
