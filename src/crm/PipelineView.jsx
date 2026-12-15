@@ -1,5 +1,5 @@
 // Pipeline de ventas (deals por etapa) con tareas asociadas.
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { TreeCaret } from "../shared/TreeCaret.jsx";
 import { TreeBranch } from "../shared/TreeBranch.jsx";
 import { supabase } from "../supabaseClient.js";
@@ -20,6 +20,7 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
   const [form, setForm] = useState({ title:"", company:"", contactId:"", rut:"", value:"", stage:"propuesta", probability:"40", closeDate:"", quoteNumber:"", serie:"COT" });
   const [dragDealId, setDragDealId] = useState(null);
   const [dragOverKey, setDragOverKey] = useState(null); // "COT:propuesta" | "SIN:cerrado"
+  const [dragOverMonth, setDragOverMonth] = useState(null); // "COT:cerrado:2026-12"
   const [quoteBusqueda, setQuoteBusqueda] = useState("");
   const [quoteFound, setQuoteFound] = useState(null);
   const [quoteSearching, setQuoteSearching] = useState(false);
@@ -123,6 +124,25 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
     setDeals(deals.map(d=>d.id===id?{...d, stage, ...(stage==="rechazado"?{motivoRechazo:motivo||"", fechaRechazo:updates.fecha_rechazo}:{})}:d));
   };
 
+  // Mueve un deal a otro mes (pronóstico de ingresos) sin tocar su cotización:
+  // el mes se guarda en la fecha de cierre estimada. Conserva el día si ya
+  // tenía fecha; si no, usa el 1. Con "" vuelve al mes de la cotización.
+  const moveDealMonth = async (id, monthKey) => {
+    const deal = deals.find(d=>d.id===id);
+    if(!deal) return;
+    let nueva = null;
+    if(monthKey && monthKey!=="sin-fecha"){
+      const [y,m] = monthKey.split("-").map(Number);
+      const ultimo = new Date(y, m, 0).getDate();
+      const dia = Math.min(Number((deal.closeDate||"").slice(8,10))||1, ultimo);
+      nueva = `${monthKey}-${String(dia).padStart(2,"0")}`;
+    }
+    if((deal.closeDate||null)===nueva) return;
+    const { error } = await supabase.from("deals").update({ fecha_cierre:nueva }).eq("id", id);
+    if(error) return;
+    setDeals(prev=>prev.map(d=>d.id===id?{...d, closeDate:nueva}:d));
+  };
+
   const [rejectModal, setRejectModal] = useState(null); // { dealId }
   const [rejectReason, setRejectReason] = useState("");
   const [rejectOtro, setRejectOtro] = useState("");
@@ -193,11 +213,24 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
     const label = new Date(Number(y), Number(m)-1, 1).toLocaleDateString("es-CL", { month:"long", year:"numeric" });
     return label.charAt(0).toUpperCase()+label.slice(1);
   };
-  const groupDealsByMonth = (dealsArr) => {
+  // Mes en que se pronostica el ingreso: la fecha de cierre estimada si está
+  // definida (así se puede mover entre meses); si no, la fecha de la cotización.
+  const mesDeal = useCallback((d) => {
+    if(d.closeDate) return d.closeDate.slice(0,7);
+    const cot = cotFechas.find(c=>c.id===d.quoteId);
+    return cot?.fecha ? cot.fecha.slice(0,7) : "sin-fecha";
+  }, [cotFechas]);
+  // Meses que existen en algún deal + el actual: destinos al arrastrar
+  const mesesDestino = useMemo(()=>{
+    const set = new Set([hoyISO().slice(0,7)]);
+    deals.forEach(d=>{ const k=mesDeal(d); if(k!=="sin-fecha") set.add(k); });
+    return [...set];
+  },[deals, mesDeal]);
+  const groupDealsByMonth = (dealsArr, extraKeys=[]) => {
     const groups = {};
+    extraKeys.forEach(k=>{ groups[k] = []; });
     dealsArr.forEach(d=>{
-      const cot = cotFechas.find(c=>c.id===d.quoteId);
-      const key = cot?.fecha ? cot.fecha.slice(0,7) : "sin-fecha";
+      const key = mesDeal(d);
       (groups[key] = groups[key]||[]).push(d);
     });
     const ordered = Object.keys(groups).filter(k=>k!=="sin-fecha").sort()
@@ -215,9 +248,8 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
   const monthlyStats = useMemo(()=>{
     const groups = {};
     deals.forEach(d=>{
-      const cot = cotFechas.find(c=>c.id===d.quoteId);
-      if(!cot?.fecha) return;
-      const key = cot.fecha.slice(0,7);
+      const key = mesDeal(d);
+      if(key==="sin-fecha") return;
       if(!groups[key]) groups[key] = { propuesta:0, cerrado:0, rechazado:0 };
       groups[key][d.stage] = (groups[key][d.stage]||0) + Number(d.value);
     });
@@ -225,7 +257,7 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
       const g = groups[key];
       return { key, year:key.slice(0,4), label:monthLabel(key), shortLabel:monthShortLabel(key), ...g, total:g.propuesta+g.cerrado+g.rechazado };
     });
-  },[deals, cotFechas]);
+  },[deals, mesDeal]);
 
   // Donas agrupadas por año — una fila por año, para que escale bien con 12+ meses
   const monthlyByYear = useMemo(()=>{
@@ -318,6 +350,12 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
                       <div style={{ fontFamily:FONT_NUM, fontSize:12, color:C.green, fontWeight:700 }}>{fmt(d.value)}</div>
                       <div style={{ fontFamily:FONT, fontSize:10, color:C.textMuted }}>{fmtDate(d.closeDate)}</div>
                     </div>
+                    <label style={{ display:"flex", alignItems:"center", gap:6, fontFamily:FONT, fontSize:10, color:C.textDim, marginBottom:7 }}>
+                      Mes de ingreso
+                      <input type="month" value={mesDeal(d)==="sin-fecha"?"":mesDeal(d)} onChange={e=>moveDealMonth(d.id, e.target.value)}
+                        title="Mover este deal a otro mes (vacío = mes de la cotización)"
+                        style={{ background:C.bg, border:`1px solid ${C.border}`, borderRadius:5, padding:"2px 6px", fontFamily:FONT, fontSize:10, color:C.text, colorScheme:theme==="dark"?"dark":"light" }} />
+                    </label>
                     {stage.key === "cerrado" && (()=>{ const pct=d.pctAnticipo||50; const ant=Math.round(d.value*pct/100); const saldo=d.value-ant; return (
                       <div style={{ fontFamily:FONT, fontSize:10, color:C.textDim, marginBottom:7 }}>
                         Anticipo esperado: <span style={{ color:C.textMuted }}>{fmt(ant)} ({pct}%)</span> · Saldo: <span style={{ color:C.textMuted }}>{fmt(saldo)}</span>
@@ -387,12 +425,12 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
       : null;
     const dropKey = `${laneKey}:${stage.key}`;
     const isDropTarget = dragDealId && dragOverKey===dropKey;
-    const monthGroups = groupDealsByMonth(stageDeals);
+    const monthGroups = groupDealsByMonth(stageDeals, dragDealId ? mesesDestino : []);
     return (
       <div key={`${laneKey}-${stage.key}`}
         onDragOver={e=>{ e.preventDefault(); setDragOverKey(dropKey); }}
         onDragLeave={e=>{ if(!e.currentTarget.contains(e.relatedTarget)) setDragOverKey(null); }}
-        onDrop={e=>{ e.preventDefault(); if(dragDealId) requestMoveDeal(dragDealId, stage.key); setDragDealId(null); setDragOverKey(null); }}
+        onDrop={e=>{ e.preventDefault(); const arrastrado=deals.find(x=>x.id===dragDealId); if(arrastrado && arrastrado.stage!==stage.key) requestMoveDeal(dragDealId, stage.key); setDragDealId(null); setDragOverKey(null); setDragOverMonth(null); }}
         style={{ outline: isDropTarget ? `2px dashed ${accentColor}` : "2px dashed transparent", borderRadius:8, transition:"outline 0.15s" }}>
         <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10, padding:"8px 12px", background:C.card, borderRadius:8, border:`1px solid ${accentColor}33` }}>
           <div>
@@ -410,7 +448,10 @@ export function PipelineView({ deals, setDeals, contacts, tasks, setTasks, isMob
             return (
               <div key={group.key}>
                 <button onClick={()=>setMonthOverride(p=>({...p,[groupKey]:!isOpen}))}
-                  style={{ width:"100%", display:"flex", flexDirection:"column", padding:"6px 10px", background:C.bg, border:`1px solid ${C.border}`, borderRadius:6, cursor:"pointer", marginBottom: isOpen?7:0 }}>
+                  onDragOver={e=>{ if(dragDealId){ e.preventDefault(); setDragOverMonth(groupKey); } }}
+                  onDragLeave={()=>setDragOverMonth(k=>k===groupKey?null:k)}
+                  onDrop={()=>{ if(dragDealId) moveDealMonth(dragDealId, group.key); setDragOverMonth(null); }}
+                  style={{ width:"100%", display:"flex", flexDirection:"column", padding:"6px 10px", background:dragOverMonth===groupKey?`${accentColor}22`:C.bg, border:`1px ${dragDealId&&group.deals.length===0?"dashed":"solid"} ${dragOverMonth===groupKey?accentColor:C.border}`, borderRadius:6, cursor:"pointer", marginBottom: isOpen?7:0 }}>
                   <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", width:"100%" }}>
                     <span style={{ display:"flex", alignItems:"center", gap:4, fontFamily:FONT, fontSize:10, color:C.textMuted, textTransform:"uppercase", letterSpacing:"0.06em" }}><TreeCaret collapsed={!isOpen} color={C.textMuted} /> {group.label}</span>
                     <span style={{ fontFamily:FONT, fontSize:10, color:C.textDim }}>{group.deals.length}</span>
