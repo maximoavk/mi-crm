@@ -8,6 +8,7 @@ import { fmt, fmtClp } from "../shared/format.js";
 import { EMPRESA, EMPRESA_RUT, TITULAR } from "../shared/empresa.js";
 import { OC_ESTADOS } from "./ocEstados.js";
 import { TreeCaret } from "../shared/TreeCaret.jsx";
+import { siguienteNumeroOC } from "./proyecto/calculos.js";
 
 // ── MÓDULO DE COMPRAS ────────────────────────────────────────────────────────
 
@@ -235,8 +236,15 @@ export function PurchaseView({ autoNew, onAutoNewHandled }) {
     const validLines = lines.filter(l=>l.product_id && l.cantidad>0 && l.precio_unitario>0);
     if (validLines.length===0) return;
     setSavingOC(true);
+    let ocNuevaId = null; // cabecera recién creada: se borra si fallan sus líneas
     try {
       let ocId = editingOC?.id;
+      // Un precio pudo borrarse del maestro con esta pantalla abierta: la línea
+      // se guarda sin ese vínculo en vez de romper la foreign key.
+      const idsPrecio = [...new Set(validLines.map(l=>l.supplier_price_id).filter(Boolean))];
+      const vigentes = new Set(idsPrecio.length
+        ? (await must(supabase.from("product_prices").select("id").in("id", idsPrecio))).map(p=>p.id)
+        : []);
       const ocData = {
         supplier_id:    ocForm.supplier_id||null,
         cotizacion_id:  ocForm.cotizacion_id||null,
@@ -247,20 +255,25 @@ export function PurchaseView({ autoNew, onAutoNewHandled }) {
       if (editingOC) {
         await must(supabase.from("purchase_orders").update(ocData).eq("id", ocId));
       } else {
-        const data = await must(supabase.from("purchase_orders").insert({ ...ocData, numero_oc: getNextNumOC() }).select().single());
-        ocId = data.id;
+        // El número se calcula con lo que hay en la base, no con lo cargado en pantalla
+        const existentes = await must(supabase.from("purchase_orders").select("numero_oc"));
+        const numero_oc = siguienteNumeroOC(existentes.map(o=>o.numero_oc));
+        const data = await must(supabase.from("purchase_orders").insert({ ...ocData, numero_oc }).select().single());
+        ocId = ocNuevaId = data.id;
       }
       const linesDb = validLines.map(l=>({
         purchase_order_id: ocId,
         product_id:        l.product_id,
-        supplier_price_id: l.supplier_price_id||null,
+        supplier_price_id: vigentes.has(l.supplier_price_id) ? l.supplier_price_id : null,
         cantidad:          Number(l.cantidad),
         precio_unitario:   Math.round(Number(l.precio_unitario) * 1.19), // guardar bruto en BD
       }));
       await replaceRows(supabase, "purchase_order_lines", "purchase_order_id", ocId, linesDb);
+      ocNuevaId = null;
       setShowModal(false); setEditingOC(null);
       await loadAll();
     } catch(e) {
+      if (ocNuevaId) await supabase.from("purchase_orders").delete().eq("id", ocNuevaId);
       alert("No se pudo guardar la orden de compra: "+e.message);
     } finally { setSavingOC(false); }
   };
